@@ -1,0 +1,6 @@
+{
+  "name": "StatSense AI",
+  "description": "Intelligent Statistical Analysis, Hypothesis Testing & Predictive Insights Platform — From Statistical Theory to Intelligent Predictions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
