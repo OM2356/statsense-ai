@@ -44,7 +44,7 @@ const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM datasets WHERE is_synth
   | { cnt: number }
   | undefined;
 
-if (!countRow || Number(countRow.cnt) === 0) {
+if (!countRow || Number(countRow.cnt) < SYNTHETIC_DATASETS.length) {
   const insertStmt = db.prepare(
     `INSERT OR IGNORE INTO datasets (id, name, description, is_synthetic, columns_json, rows_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
