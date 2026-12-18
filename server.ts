@@ -6,18 +6,29 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { GoogleGenAI } from '@google/genai';
 import {
+  createConsentCookieHeader,
+  createSessionCookieHeader,
+  resolveOrIssueSession,
+  sanitizeComputedContext,
+  verifyMutationOrigin,
+} from './api/_lib/consent';
+import {
   addHistory,
   clearHistory,
   deleteAllUserDatasets,
   deleteUserDataset,
   getAllDatasets,
   getHistory,
+  getSessionConsent,
   saveDataset,
+  setSessionConsent,
+  withdrawSessionConsent,
 } from './server/db';
 
 const execFileAsync = promisify(execFile);
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
 
 // Fixed, allowlisted Python Practical scripts (never executes user-uploaded code)
@@ -326,26 +337,117 @@ app.post('/api/practicals/run', async (req, res) => {
   }
 });
 
+// Persistent Server-Side External AI Consent Management (SQLite + signed HttpOnly cookie)
+app.get('/api/ai/consent', (req, res) => {
+  try {
+    const session = resolveOrIssueSession(req);
+    const stored = getSessionConsent(session.sid);
+    const updatedAt = stored.updatedAt;
+    if (session.isNew || !stored.exists) {
+      res.setHeader('Set-Cookie', [
+        createSessionCookieHeader(session.sid, req),
+        createConsentCookieHeader(session.sid, false, updatedAt ?? new Date().toISOString(), req),
+      ]);
+    }
+    res.json({
+      consentGiven: stored.consentGiven,
+      updatedAt,
+      backendEnforced: true,
+      persistence: 'sqlite',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load consent' });
+  }
+});
+
+const handleUpdateConsent = (req: express.Request, res: express.Response) => {
+  try {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin for consent update.' });
+      return;
+    }
+    const { consentGiven } = req.body ?? {};
+    if (typeof consentGiven !== 'boolean') {
+      res.status(400).json({ error: 'Boolean field consentGiven is required.' });
+      return;
+    }
+    const session = resolveOrIssueSession(req);
+    const saved = setSessionConsent(session.sid, consentGiven);
+    res.setHeader('Set-Cookie', [
+      createSessionCookieHeader(session.sid, req),
+      createConsentCookieHeader(session.sid, saved.consentGiven, saved.updatedAt, req),
+    ]);
+    res.json({
+      consentGiven: saved.consentGiven,
+      updatedAt: saved.updatedAt,
+      backendEnforced: true,
+      persistence: 'sqlite',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save consent' });
+  }
+};
+
+app.post('/api/ai/consent', handleUpdateConsent);
+app.put('/api/ai/consent', handleUpdateConsent);
+
+app.delete('/api/ai/consent', (req, res) => {
+  try {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin for consent withdrawal.' });
+      return;
+    }
+    const session = resolveOrIssueSession(req);
+    const saved = withdrawSessionConsent(session.sid);
+    res.setHeader('Set-Cookie', [
+      createSessionCookieHeader(session.sid, req),
+      createConsentCookieHeader(session.sid, false, saved.updatedAt, req),
+    ]);
+    res.json({
+      consentGiven: false,
+      updatedAt: saved.updatedAt,
+      withdrawn: true,
+      backendEnforced: true,
+      persistence: 'sqlite',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to withdraw consent' });
+  }
+});
+
 // Secure Server-Side Gemini AI Statistics Assistant
 app.post('/api/ai/chat', async (req, res) => {
-  const ai = getGeminiClient();
-  if (!ai) {
-    res.status(503).json({
-      error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
-    });
+  if (!verifyMutationOrigin(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
     return;
   }
 
   try {
-    const { prompt, contextSummary, includeDatasetContext, consentGiven, history } = req.body ?? {};
+    const { prompt, contextSummary, includeComputedContext, includeDatasetContext, history } =
+      req.body ?? {};
     if (typeof prompt !== 'string' || !prompt.trim()) {
       res.status(400).json({ error: 'Prompt text is required.' });
       return;
     }
 
-    if (includeDatasetContext && !consentGiven) {
+    // Never trust client-supplied consentGiven. Always look up stored session consent in SQLite.
+    const session = resolveOrIssueSession(req);
+    const storedConsent = session.isNew ? false : getSessionConsent(session.sid).consentGiven;
+    const wantsComputedContext = Boolean(includeComputedContext ?? includeDatasetContext);
+
+    if (wantsComputedContext && !storedConsent) {
       res.status(403).json({
-        error: 'Explicit user consent is required before sharing uploaded dataset summaries with the AI service.',
+        error:
+          'External AI consent is OFF or withdrawn on the server. Enable External AI Consent in AI settings before sending computed context, or uncheck "Include Computed Context".',
+        code: 'CONSENT_REQUIRED',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -357,10 +459,11 @@ Strict rules:
 3. Clearly distinguish mathematical/statistical evidence from interpretation or assumptions.
 4. Cover formulas clearly using clean text notation, explain assumptions (normality, variance equality, sample size), and recommend appropriate tests (Z-test, t-test, paired t, F-test, Chi-Square, ANOVA, Logistic Regression).`;
 
-    const contextBlock =
-      includeDatasetContext && contextSummary
-        ? `\n\n[COMPUTED STATISTICAL CONTEXT FROM APP]\n${String(contextSummary).slice(0, 6000)}\n[END CONTEXT]`
-        : '';
+    const safeContext =
+      storedConsent && wantsComputedContext ? sanitizeComputedContext(contextSummary) : '';
+    const contextBlock = safeContext
+      ? `\n\n[COMPUTED STATISTICAL CONTEXT FROM APP]\n${safeContext}\n[END CONTEXT]`
+      : '';
 
     const priorHistoryText = Array.isArray(history)
       ? history
@@ -372,7 +475,7 @@ Strict rules:
     const fullInput = [
       priorHistoryText ? `Previous conversation:\n${priorHistoryText}` : '',
       contextBlock,
-      `Student question: ${prompt.trim()}`,
+      `Student question: ${prompt.trim().slice(0, 4000)}`,
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -390,7 +493,10 @@ Strict rules:
       return;
     }
 
-    res.json({ reply: answer });
+    res.json({
+      reply: answer,
+      usedComputedContext: Boolean(contextBlock),
+    });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Gemini request failed';
     res.status(500).json({ error: message });

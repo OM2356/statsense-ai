@@ -1,11 +1,14 @@
-import { Database, Server, ShieldAlert, Trash2 } from 'lucide-react';
+import { Database, Server, ShieldAlert, ShieldOff, Trash2 } from 'lucide-react';
 import React, { useState } from 'react';
 import { HealthInfo } from '../types';
 
 interface SettingsViewProps {
   health: HealthInfo | null;
   consentGiven: boolean;
-  onToggleConsent: (val: boolean) => void;
+  consentUpdatedAt: string | null;
+  consentSaving: boolean;
+  onToggleConsent: (val: boolean) => Promise<void>;
+  onWithdrawConsent: () => Promise<void>;
   onClearUploadedDatasets: () => Promise<void>;
   onClearHistory: () => Promise<void>;
 }
@@ -13,7 +16,10 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   health,
   consentGiven,
+  consentUpdatedAt,
+  consentSaving,
   onToggleConsent,
+  onWithdrawConsent,
   onClearUploadedDatasets,
   onClearHistory,
 }) => {
@@ -27,7 +33,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-center gap-2.5">
             <Database className="h-5 w-5 text-cyan-400" />
             <h2 className="text-base font-display font-semibold text-slate-100">
-              Data Storage & Security Disclosure
+              Data Storage & AI Consent Settings
             </h2>
           </div>
           <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
@@ -42,18 +48,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
           </div>
 
-          <div className="rounded-lg border border-slate-800 bg-[#070B14] p-3.5">
-            <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+          <div className="rounded-lg border border-slate-800 bg-[#070B14] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-100">External AI Consent (Google Gemini)</span>
+              <span
+                className={`rounded px-2 py-0.5 font-mono text-[11px] ${
+                  consentGiven
+                    ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-slate-900 text-slate-400 border border-slate-700'
+                }`}
+              >
+                {consentGiven ? 'ON' : 'OFF (Default)'}
+              </span>
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Enabling consent allows aggregated dataset column statistics, schema metadata, and up to 5 recent test summaries to be sent to Google&rsquo;s Gemini API only when <strong className="text-slate-200">&ldquo;Include Computed Context&rdquo;</strong> is checked. Raw CSV rows are never transmitted, and prompt-only Gemini questions work even with consent OFF.
+            </p>
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer pt-1">
               <input
                 type="checkbox"
                 checked={consentGiven}
-                onChange={(e) => onToggleConsent(e.target.checked)}
+                disabled={consentSaving}
+                onChange={(e) => {
+                  void onToggleConsent(e.target.checked);
+                }}
                 className="mt-0.5 accent-cyan-400"
               />
               <span>
-                Allow AI Statistics Tutor to include aggregated dataset column statistics and recent test summaries in Gemini prompts.
+                Allow sharing selected aggregated statistical context with Google&rsquo;s Gemini API (verified and persisted by server session)
               </span>
             </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
+              <span className="text-slate-500">
+                {consentUpdatedAt
+                  ? `Preference saved ${new Date(consentUpdatedAt).toLocaleString()}`
+                  : 'Default state: OFF until explicitly enabled'}
+              </span>
+              {consentGiven && (
+                <button
+                  type="button"
+                  disabled={consentSaving}
+                  onClick={() => {
+                    void onWithdrawConsent();
+                    setNotice('External AI consent withdrawn. Computed context requests are blocked.');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-950/30 hover:bg-rose-950/60 px-2.5 py-1 text-xs font-medium text-rose-200 transition-colors"
+                >
+                  <ShieldOff className="h-3.5 w-3.5" />
+                  Withdraw Consent
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-3 pt-2">

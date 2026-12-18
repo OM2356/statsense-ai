@@ -37,6 +37,12 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS ai_consent_records (
+    session_id TEXT PRIMARY KEY,
+    consent_given INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 // Seed synthetic datasets if not present
@@ -175,3 +181,46 @@ export function addHistory(entry: {
 export function clearHistory() {
   db.prepare('DELETE FROM analysis_history').run();
 }
+
+export function getSessionConsent(sessionId: string): {
+  exists: boolean;
+  consentGiven: boolean;
+  updatedAt: string | null;
+} {
+  const row = db
+    .prepare('SELECT consent_given, updated_at FROM ai_consent_records WHERE session_id = ?')
+    .get(sessionId) as { consent_given: number; updated_at: string } | undefined;
+
+  if (!row) {
+    return { exists: false, consentGiven: false, updatedAt: null };
+  }
+  return {
+    exists: true,
+    consentGiven: Number(row.consent_given) === 1,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function setSessionConsent(
+  sessionId: string,
+  consentGiven: boolean
+): { consentGiven: boolean; updatedAt: string } {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO ai_consent_records (session_id, consent_given, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       consent_given = excluded.consent_given,
+       updated_at = excluded.updated_at`
+  ).run(sessionId, consentGiven ? 1 : 0, now);
+
+  return { consentGiven: Boolean(consentGiven), updatedAt: now };
+}
+
+export function withdrawSessionConsent(sessionId: string): {
+  consentGiven: boolean;
+  updatedAt: string;
+} {
+  return setSessionConsent(sessionId, false);
+}
+

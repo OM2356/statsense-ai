@@ -1,7 +1,16 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  readVerifiedConsentCookie,
+  ReqHeadersLike,
+  resolveOrIssueSession,
+  sanitizeComputedContext,
+  verifyMutationOrigin,
+} from '../_lib/consent';
 
 interface ReqLike {
   method?: string;
+  secure?: boolean;
+  headers: ReqHeadersLike;
   body?: unknown;
 }
 
@@ -28,12 +37,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.trim() === '' || apiKey === 'MY_GEMINI_API_KEY') {
-    res.status(503).json({
-      error:
-        'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Vercel Project Settings > Environment Variables.',
-    });
+  if (!verifyMutationOrigin(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
     return;
   }
 
@@ -41,8 +46,9 @@ export default async function handler(req: ReqLike, res: ResLike) {
     const body = parseBody(req.body);
     const prompt = body.prompt;
     const contextSummary = body.contextSummary;
-    const includeDatasetContext = Boolean(body.includeDatasetContext);
-    const consentGiven = Boolean(body.consentGiven);
+    const wantsComputedContext = Boolean(
+      body.includeComputedContext ?? body.includeDatasetContext
+    );
     const history = body.history;
 
     if (typeof prompt !== 'string' || !prompt.trim()) {
@@ -50,10 +56,26 @@ export default async function handler(req: ReqLike, res: ResLike) {
       return;
     }
 
-    if (includeDatasetContext && !consentGiven) {
+    // Never trust client-supplied consentGiven. Always verify server-stored signed session consent.
+    const session = resolveOrIssueSession(req);
+    const storedConsent = session.isNew
+      ? false
+      : readVerifiedConsentCookie(req, session.sid).consentGiven;
+
+    if (wantsComputedContext && !storedConsent) {
       res.status(403).json({
         error:
-          'Explicit user consent is required before sharing uploaded dataset summaries with the AI service.',
+          'External AI consent is OFF or withdrawn on the server. Enable External AI Consent in AI settings before sending computed context, or uncheck "Include Computed Context".',
+        code: 'CONSENT_REQUIRED',
+      });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey.trim() === '' || apiKey === 'MY_GEMINI_API_KEY') {
+      res.status(503).json({
+        error:
+          'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Vercel Project Settings > Environment Variables.',
       });
       return;
     }
@@ -70,10 +92,11 @@ Strict rules:
 3. Clearly distinguish mathematical/statistical evidence from interpretation or assumptions.
 4. Cover formulas clearly using clean text notation, explain assumptions (normality, variance equality, sample size), and recommend appropriate tests (Z-test, t-test, paired t, F-test, Chi-Square, ANOVA, Logistic Regression).`;
 
-    const contextBlock =
-      includeDatasetContext && contextSummary
-        ? `\n\n[COMPUTED STATISTICAL CONTEXT FROM APP]\n${String(contextSummary).slice(0, 6000)}\n[END CONTEXT]`
-        : '';
+    const safeContext =
+      storedConsent && wantsComputedContext ? sanitizeComputedContext(contextSummary) : '';
+    const contextBlock = safeContext
+      ? `\n\n[COMPUTED STATISTICAL CONTEXT FROM APP]\n${safeContext}\n[END CONTEXT]`
+      : '';
 
     const priorHistoryText = Array.isArray(history)
       ? history
@@ -88,7 +111,7 @@ Strict rules:
     const fullInput = [
       priorHistoryText ? `Previous conversation:\n${priorHistoryText}` : '',
       contextBlock,
-      `Student question: ${prompt.trim()}`,
+      `Student question: ${prompt.trim().slice(0, 4000)}`,
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -106,7 +129,10 @@ Strict rules:
       return;
     }
 
-    res.status(200).json({ reply: answer });
+    res.status(200).json({
+      reply: answer,
+      usedComputedContext: Boolean(contextBlock),
+    });
   } catch (err: unknown) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Gemini request failed',

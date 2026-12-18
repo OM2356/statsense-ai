@@ -87,6 +87,8 @@ export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [consentGiven, setConsentGiven] = useState(false);
+  const [consentUpdatedAt, setConsentUpdatedAt] = useState<string | null>(null);
+  const [consentSaving, setConsentSaving] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   const handleSelectModule = useCallback((id: ModuleId) => {
@@ -118,10 +120,11 @@ export default function App() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const [dsRes, histRes, healthRes] = await Promise.all([
+      const [dsRes, histRes, healthRes, consentRes] = await Promise.all([
         fetch(apiUrl('/api/datasets')),
         fetch(apiUrl('/api/history')),
         fetch(apiUrl('/api/health')),
+        fetch(apiUrl('/api/ai/consent'), { credentials: 'include' }),
       ]);
 
       let isServerless = false;
@@ -129,6 +132,12 @@ export default function App() {
         const hData: HealthInfo = await healthRes.json();
         setHealth(hData);
         isServerless = Boolean(hData.serverless);
+      }
+
+      if (consentRes.ok) {
+        const cData = await consentRes.json();
+        setConsentGiven(cData.consentGiven === true);
+        setConsentUpdatedAt(typeof cData.updatedAt === 'string' ? cData.updatedAt : null);
       }
 
       if (dsRes.ok) {
@@ -163,6 +172,62 @@ export default function App() {
       setLoading(false);
     }
   }, []);
+
+  const handleToggleConsent = useCallback(
+    async (next: boolean) => {
+      setConsentSaving(true);
+      try {
+        const resp = await fetch(apiUrl('/api/ai/consent'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'StatSense',
+          },
+          body: JSON.stringify({ consentGiven: next }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const verified = data.consentGiven === true;
+          setConsentGiven(verified);
+          setConsentUpdatedAt(typeof data.updatedAt === 'string' ? data.updatedAt : null);
+          pushNotification(
+            verified ? 'External AI Consent Enabled' : 'External AI Consent Disabled',
+            verified
+              ? 'Aggregated statistical summaries may now be shared when "Include Computed Context" is checked.'
+              : 'Computed dataset context sharing is OFF.'
+          );
+        }
+      } finally {
+        setConsentSaving(false);
+      }
+    },
+    [pushNotification]
+  );
+
+  const handleWithdrawConsent = useCallback(async () => {
+    setConsentSaving(true);
+    try {
+      const resp = await fetch(apiUrl('/api/ai/consent'), {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'StatSense',
+        },
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        setConsentGiven(false);
+        setConsentUpdatedAt(typeof data.updatedAt === 'string' ? data.updatedAt : null);
+        pushNotification(
+          'External AI Consent Withdrawn',
+          'Consent revoked on server. Future computed-context requests to Gemini are blocked.'
+        );
+      }
+    } finally {
+      setConsentSaving(false);
+    }
+  }, [pushNotification]);
 
   useEffect(() => {
     loadWorkspace();
@@ -381,7 +446,10 @@ export default function App() {
                   activeDataset={activeDataset}
                   history={history}
                   consentGiven={consentGiven}
-                  onToggleConsent={setConsentGiven}
+                  consentUpdatedAt={consentUpdatedAt}
+                  consentSaving={consentSaving}
+                  onToggleConsent={handleToggleConsent}
+                  onWithdrawConsent={handleWithdrawConsent}
                   geminiConfigured={Boolean(health?.geminiConfigured)}
                 />
               )}
@@ -392,7 +460,10 @@ export default function App() {
                 <SettingsView
                   health={health}
                   consentGiven={consentGiven}
-                  onToggleConsent={setConsentGiven}
+                  consentUpdatedAt={consentUpdatedAt}
+                  consentSaving={consentSaving}
+                  onToggleConsent={handleToggleConsent}
+                  onWithdrawConsent={handleWithdrawConsent}
                   onClearUploadedDatasets={handleClearUploadedDatasets}
                   onClearHistory={handleClearHistory}
                 />
